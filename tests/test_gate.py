@@ -41,3 +41,13 @@ class Gate(unittest.TestCase):
         for net in ("0.0.0.0/0","8.0.0.0/8","::/0"):
             with self.assertRaises(ValueError):
                 gate_app(self.store, "10.0.0.2", [net])
+
+    def test_bypass_still_fails_closed(self):
+        self.store.path.unlink()
+        self.assertEqual(self.client.get("/authorize", headers={"X-Forwarded-For":"192.168.1.2"}).status_code,503)
+
+    def test_blocked_private_source_cannot_bypass(self):
+        from iam.policy import Denied
+        with self.assertRaises(Denied):
+            self.store.submit("alice", ["Access.Admin"], "192.168.1.2", 10, ["8.0.0.0/8"])
+        self.assertEqual(self.client.get("/authorize", headers={"X-Forwarded-For":"192.168.1.2"}).status_code,403)

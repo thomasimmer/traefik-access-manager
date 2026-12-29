@@ -61,6 +61,15 @@ def audit(event, **fields):
                         separators=(",", ":"), ensure_ascii=True))
 
 
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON key")
+        result[key] = value
+    return result
+
+
 def empty_state():
     return {"schema": 1, "grants": [], "pending": [], "blocks": [], "strikes": []}
 
@@ -116,7 +125,7 @@ class Store:
             data = handle.read(MAX_STATE_BYTES + 1)
         if len(data) > MAX_STATE_BYTES:
             raise ValueError("Oversized state")
-        return _validate(json.loads(data))
+        return _validate(json.loads(data, object_pairs_hook=unique_object))
 
     def _write(self, state):
         payload = json.dumps(_validate(state), separators=(",", ":"), allow_nan=False)
@@ -164,11 +173,17 @@ class Store:
         return any(r["ip"] == ip or (user is not None and r["user"] == user)
                    for r in self.active(state["blocks"], now))
 
-    def authorize(self, ip):
-        ip = address(ip, public=True)
+    def authorize(self, ip, bypass=False):
+        ip = address(ip)
         state = self.read()
         now = self.now()
         if self.blocked(state, ip, now=now):
+            return False
+        if bypass:
+            return True
+        try:
+            address(ip, public=True)
+        except InvalidAddress:
             return False
         return any(r["ip"] == ip and not self.blocked(state, ip, r["user"], now)
                    for r in self.active(state["grants"], now))
@@ -263,12 +278,15 @@ class Store:
                 raise Denied("Record not found")
             if action in ("approve", "reject") and row["user"] == actor:
                 raise Denied("Self approval is prohibited")
-            if action in ("revoke", "cancel") and not admin and row["user"] != actor:
-                raise Denied("Not your record")
+            if action in ("revoke", "cancel") and not admin and (
+                    "Access.User" not in roles or row["user"] != actor):
+                raise Denied("Not your record or role")
             if action == "approve":
                 if self.blocked(state, row["ip"], row["user"], now):
                     raise Denied("Blocked request")
                 state["grants"] = [r for r in state["grants"] if not (r["user"] == row["user"] and r["ip"] == row["ip"])]
+                if sum(r["user"] == row["user"] for r in state["grants"]) >= 30:
+                    raise Denied("Active grant limit reached")
                 state["grants"].append(self._record(row["user"], row["ip"], now, row["minutes"] * 60, approved_by=actor))
             state[kind].remove(row)
             self._write(state)

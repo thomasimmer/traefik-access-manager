@@ -5,7 +5,7 @@ An independent open-source project, not affiliated with Traefik Labs. A self-hos
 JSON. No Traefik plugin, Docker socket, SQL database or client VPN required
 for HTTP applications.
 
-**Status:** 0.1.0-alpha, evaluation only. Do not expose production systems
+**Status:** 0.2.0-alpha, evaluation only. Do not expose production systems
 until the image, OIDC integration, Traefik source IP handling and fail-closed
 routing have passed the acceptance checklist.
 

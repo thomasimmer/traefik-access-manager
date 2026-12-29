@@ -1,31 +1,20 @@
-# Example only. Match the existing global deny priority and service names.
+# Traefik file-provider template. Supply the listed variables to Traefik's
+# environment; use only an explicit router for the portal and retain backend auth.
 http:
   routers:
     iam-portal:
-      rule: Host(`access.example.org`) && (Path(`/`) || Path(`/login`) || Path(`/callback`) || Path(`/grant`) || Path(`/action`) || Path(`/logout`) || Path(`/style.css`))
-      entryPoints: [websecure]
-      priority: 2000000300
+      rule: 'Host(`{{ env "IAM_PORTAL_HOST" }}`) && (Path(`/`) || Path(`/login`) || Path(`/callback`) || Path(`/grant`) || Path(`/action`) || Path(`/logout`) || Path(`/style.css`))'
+      entryPoints: ['{{ env "TRAEFIK_ENTRYPOINT" }}']
+      priority: {{ env "TRAEFIK_PORTAL_PRIORITY" }}
       middlewares: [iam-rate]
       service: iam-portal
       tls:
-        certResolver: letsencrypt
-    example-jit:
-      rule: Host(`private.example.org`)
-      entryPoints: [websecure]
-      priority: 2000000100
-      middlewares: [iam-jit]
-      service: example-service
-      tls:
-        certResolver: letsencrypt
+        certResolver: '{{ env "TRAEFIK_CERT_RESOLVER" }}'
   services:
     iam-portal:
       loadBalancer:
         servers:
-          - url: http://iam-portal:8080
-    example-service:
-      loadBalancer:
-        servers:
-          - url: http://example-backend:8080
+          - url: 'http://{{ env "PORTAL_ALIAS" }}:{{ env "PORTAL_PORT" }}'
   middlewares:
     iam-rate:
       rateLimit:
@@ -33,7 +22,7 @@ http:
         burst: 20
     iam-jit:
       forwardAuth:
-        address: http://iam-gate:8081/authorize
+        address: 'http://{{ env "GATE_ALIAS" }}:{{ env "GATE_PORT" }}/authorize'
         trustForwardHeader: false
         authRequestHeaders: [X-IAM-Unused]
         maxResponseBodySize: 4096

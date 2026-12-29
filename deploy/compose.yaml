@@ -1,67 +1,72 @@
-name: traefik-access-manager
 x-runtime: &runtime
-  image: ${IAM_IMAGE:-ghcr.io/thomasimmer/traefik-access-manager:latest}
+  image: ${IAM_IMAGE:?Set a verified image reference}
   restart: unless-stopped
   labels:
     com.centurylinklabs.watchtower.enable: 'false'
   read_only: true
   cap_drop: [ALL]
   security_opt: [no-new-privileges:true]
-  pids_limit: 128
-  mem_limit: 256m
+  pids_limit: ${PIDS_LIMIT:-128}
+  mem_limit: ${MEMORY_LIMIT:-256m}
   tmpfs: [/tmp:rw,noexec,nosuid,size=16m]
   logging:
     driver: json-file
     options:
-      max-size: "10m"
-      max-file: "5"
+      max-size: "${LOG_MAX_SIZE:-10m}"
+      max-file: "${LOG_MAX_FILES:-5}"
       compress: "true"
+x-healthcheck: &healthcheck
+  test: ["CMD", "python", "-m", "iam", "health"]
+  interval: 30s
+  timeout: 5s
+  retries: 3
 services:
   portal:
     <<: *runtime
     environment:
       MODE: portal
-      TRUSTED_PROXY_IP: ${TRAEFIK_IP:?Set Traefik IP}
+      LISTEN_PORT: ${PORTAL_PORT:-8080}
+      TRUSTED_PROXY_IP: ${TRAEFIK_IP:?Set trusted proxy IP}
       PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:?Set origin}
       OIDC_ISSUER: ${OIDC_ISSUER:?Set issuer}
       OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:?Set client ID}
+      OIDC_ROLE_CLAIM: ${OIDC_ROLE_CLAIM:-roles}
+      OIDC_ROLE_USER: ${OIDC_ROLE_USER:-Access.User}
+      OIDC_ROLE_ADMIN: ${OIDC_ROLE_ADMIN:-Access.Admin}
+      OIDC_ROLE_APPROVER: ${OIDC_ROLE_APPROVER:-Access.Approver}
+      OIDC_ROLE_AUDITOR: ${OIDC_ROLE_AUDITOR:-Access.Auditor}
+      SESSION_SECONDS: ${SESSION_SECONDS:-900}
       OIDC_CLIENT_SECRET_FILE: /run/secrets/oidc_client_secret
       SESSION_SECRET_FILE: /run/secrets/session_secret
     secrets: [oidc_client_secret, session_secret]
     volumes: [state:/data]
     networks:
       access:
-        aliases: [iam-portal]
+        aliases: ["${PORTAL_ALIAS:-iam-portal}"]
       egress: {}
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz',timeout=3)"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
+    healthcheck: *healthcheck
   gate:
     <<: *runtime
     environment:
       MODE: gate
-      TRUSTED_PROXY_IP: ${TRAEFIK_IP:?Set Traefik IP}
+      LISTEN_PORT: ${GATE_PORT:-8081}
+      TRUSTED_PROXY_IP: ${TRAEFIK_IP:?Set trusted proxy IP}
       BYPASS_CIDRS: ${BYPASS_CIDRS:-}
     volumes: [state:/data:ro]
     networks:
       access:
-        aliases: [iam-gate]
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/healthz',timeout=3)"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
+        aliases: ["${GATE_ALIAS:-iam-gate}"]
+    healthcheck: *healthcheck
 volumes:
   state:
+    name: ${STATE_VOLUME:-iam-state}
 networks:
   access:
     external: true
-    name: ${ACCESS_NETWORK:-iam-access}
+    name: ${ACCESS_NETWORK:?Set dedicated Docker network name}
   egress: {}
 secrets:
   oidc_client_secret:
-    file: ./secrets/oidc_client_secret
+    file: ${OIDC_CLIENT_SECRET_PATH:?Set path to OIDC secret file}
   session_secret:
-    file: ./secrets/session_secret
+    file: ${SESSION_SECRET_PATH:?Set path to session secret file}

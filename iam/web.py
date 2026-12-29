@@ -11,6 +11,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from starlette.concurrency import run_in_threadpool
 
+from .sessions import Sessions
 from .policy import DURATIONS, ROLES, Denied, InvalidAddress, Store, address, audit
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -64,15 +65,15 @@ def gate_app(store, proxy, local=()):
     async def authorize(request: Request):
         try:
             ip = source_ip(request, proxy)
-            addr = ipaddress.ip_address(ip)
-            if any(addr in net for net in networks):
-                return Response(status_code=204)
-            if await run_in_threadpool(store.authorize, ip):
-                return Response(status_code=204)
-            return Response("Access not granted. Open the access portal.", status_code=403)
         except (InvalidAddress, Denied):
             audit("untrusted_forwarding")
             return Response(status_code=403)
+        try:
+            addr = ipaddress.ip_address(ip)
+            bypass = any(addr in net for net in networks)
+            if await run_in_threadpool(store.authorize, ip, bypass):
+                return Response(status_code=204)
+            return Response("Access not granted. Open the access portal.", status_code=403)
         except (OSError, ValueError):
             audit("state_unavailable")
             return Response(status_code=503)
@@ -80,15 +81,32 @@ def gate_app(store, proxy, local=()):
 
 
 CSS = """
-:root{font:16px system-ui,sans-serif;color:#14233c;background:#edf2f7}
-body{max-width:870px;margin:40px auto;padding:0 18px}h1{font-size:2rem}
-section{background:#fff;border:1px solid #dce4ed;border-radius:14px;padding:22px;margin:18px 0}
-p{line-height:1.5}small{color:#475569}textarea{width:100%;box-sizing:border-box;padding:10px;border:1px solid #94a3b8;border-radius:8px;font:inherit}
-button,a.login{border:0;border-radius:8px;background:#075985;color:white;font:inherit;font-weight:600;padding:12px 16px;cursor:pointer;text-decoration:none}
-.buttons{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:9px;margin-top:16px}
-.row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;border-top:1px solid #e2e8f0;padding:12px 0}
-.danger{background:#9f1239}.secondary{background:#475569}.notice{color:#075985}
-@media(max-width:480px){.buttons{grid-template-columns:repeat(2,minmax(0,1fr))}body{margin:18px auto}}
+:root{font:16px/1.55 system-ui,sans-serif;color:#dce7f3;background:#0b1422;color-scheme:dark}
+*{box-sizing:border-box}body{margin:0}a{color:#93c5fd}
+main{max-width:1050px;margin:auto;padding:32px 24px 60px}
+header{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:28px;flex-wrap:wrap}
+.brand{font-size:1rem;font-weight:750;letter-spacing:.01em;color:#f8fafc}
+.mark{display:inline-grid;place-items:center;background:#22c6a5;color:#09201d;border-radius:10px;width:34px;height:34px;margin-right:10px;font-weight:900}
+h1{font-size:clamp(1.8rem,4vw,2.65rem);line-height:1.15;margin:0 0 10px;color:#f8fafc}
+h2{font-size:1.1rem;margin:0 0 16px;color:#f8fafc}
+p{margin:8px 0 16px}small,.muted{color:#9fb1c6}.eyebrow{color:#94a3b8;font-size:.78rem;text-transform:uppercase;letter-spacing:.08em;font-weight:700}
+section{background:#142134;border:1px solid #283b50;border-radius:16px;padding:24px;margin:16px 0;min-width:0}
+.hero{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:24px;align-items:center}
+.ip{font-size:clamp(1.45rem,4vw,2.2rem);font-variant-numeric:tabular-nums;font-weight:730;overflow-wrap:anywhere}
+.status{display:inline-flex;align-items:center;gap:7px;border-radius:99px;background:#29394d;padding:7px 12px;font-size:.85rem;font-weight:700}
+.status.ok{color:#92f5d8;background:#143d36}.status.danger{background:#4b2633;color:#ffb8c5}
+label{display:block;font-weight:650;margin-bottom:8px}
+textarea{display:block;width:100%;padding:12px;border:1px solid #42546a;border-radius:9px;background:#0e1929;color:#fff;font:inherit;resize:vertical}
+button,a.login{display:inline-flex;align-items:center;justify-content:center;border:1px solid transparent;border-radius:10px;background:#22c6a5;color:#071d19;font:inherit;font-weight:700;padding:12px 16px;cursor:pointer;text-decoration:none}
+button:hover,a.login:hover{filter:brightness(1.13)}button:focus-visible,a:focus-visible,textarea:focus-visible{outline:3px solid #93c5fd;outline-offset:3px}
+.buttons{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:10px;margin:18px 0 8px}.buttons button{min-height:58px;font-size:1.05rem}
+.row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;border-top:1px solid #2c4055;padding:14px 0}
+.row:first-of-type{border-top:0}.row span{overflow-wrap:anywhere}.actions{display:flex;gap:8px;flex-wrap:wrap}
+button.danger{background:#50303c;color:#ffd0d7;border-color:#724052}.secondary{background:#25364b;color:#e0eaf5;border-color:#3b4c63}
+.notice{color:#9de8d6}.error{color:#ffb8c5}.login-panel{max-width:520px;margin:12vh auto 0;padding:36px}
+.footer{color:#9fb1c6;font-size:.85rem;margin-top:24px}
+@media(max-width:760px){.buttons{grid-template-columns:repeat(3,minmax(0,1fr))}.hero{grid-template-columns:1fr}.hero .status{justify-self:start}}
+@media(max-width:420px){main{padding:20px 12px}.buttons{grid-template-columns:repeat(2,minmax(0,1fr))}section{padding:18px}}
 """
 
 
@@ -96,11 +114,14 @@ def esc(value):
     return html.escape(str(value), quote=True)
 
 
-def layout(body):
-    return HTMLResponse('<!doctype html><html lang="en"><meta charset="utf-8">'
+def layout(body, status=200, top=""):
+    return HTMLResponse('<!doctype html><html lang="en"><head><meta charset="utf-8">'
                         '<meta name="viewport" content="width=device-width,initial-scale=1">'
-                        '<title>Traefik Access Manager</title><link rel="stylesheet" href="/style.css">'
-                        '<main><h1>Traefik Access Manager</h1>' + body + '</main></html>')
+                        '<title>Traefik Access Manager</title><link rel="stylesheet" href="/style.css"></head>'
+                        '<body><main><header><div class="brand"><span class="mark" aria-hidden="true">T</span>'
+                        'Traefik Access Manager</div>' + top + '</header>' + body +
+                        '<footer class="footer">IP access complements application authentication.</footer></main></body></html>',
+                        status_code=status)
 
 
 def read_secret(name):
@@ -110,7 +131,8 @@ def read_secret(name):
     return value
 
 
-def portal_app(store, proxy, origin, issuer, client_id, client_secret, session_key):
+def portal_app(store, proxy, origin, issuer, client_id, client_secret, session_key,
+               session_seconds=900, role_claim_name="roles", role_mapping=None):
     from authlib.integrations.starlette_client import OAuth
     from starlette.middleware.sessions import SessionMiddleware
 
@@ -122,9 +144,16 @@ def portal_app(store, proxy, origin, issuer, client_id, client_secret, session_k
         raise ValueError("Invalid origin or session secret")
     origin = origin.rstrip("/")
     issuer = issuer.rstrip("/")
+    if not 60 <= session_seconds <= 900:
+        raise ValueError("Session duration must be between 60 and 900 seconds")
+    role_mapping = role_mapping or {r: r for r in ROLES}
+    if set(role_mapping.values()) != ROLES or len(role_mapping) != len(ROLES):
+        raise ValueError("Invalid role mapping")
     app = base_app()
+    sessions = Sessions(clock=store.clock)
+    app.state.sessions = sessions
     app.add_middleware(SessionMiddleware, secret_key=session_key,
-                       session_cookie="__Host-iam", max_age=900, https_only=True, same_site="lax")
+                       session_cookie="__Host-iam", max_age=session_seconds, https_only=True, same_site="lax")
     oauth = OAuth()
     oauth.register(name="oidc", client_id=client_id, client_secret=client_secret,
                    server_metadata_url=issuer + "/.well-known/openid-configuration",
@@ -136,20 +165,21 @@ def portal_app(store, proxy, origin, issuer, client_id, client_secret, session_k
             return await call_next(request)
         try:
             request.state.source = source_ip(request, proxy)
+            if request.headers.getlist("host") != [urlsplit(origin).netloc]:
+                raise Denied("Unexpected host")
         except (Denied, InvalidAddress):
             return Response(status_code=403)
         return await call_next(request)
 
     def identity(request):
-        user = request.session.get("user")
-        if not user or user["expires"] <= store.now() or user["ip"] != request.state.source:
+        user = sessions.get(request.session.get("sid"), request.state.source)
+        if user is None and "sid" in request.session:
             request.session.clear()
-            return None
         return user
 
     def csrf(request, params, user):
-        if (request.headers.get("origin") != origin or
-                not secrets.compare_digest(params.get("csrf", ""), user["csrf"])):
+        if (request.headers.getlist("origin") != [origin] or
+                not secrets.compare_digest(params.get("csrf", "").encode("utf-8"), user["csrf"].encode("utf-8"))):
             raise Denied("Invalid form origin or token")
 
     async def form(request):
@@ -179,9 +209,15 @@ def portal_app(store, proxy, origin, issuer, client_id, client_secret, session_k
 
     @app.get("/login")
     async def login(request: Request):
+        sessions.revoke(request.session.get("sid"))
         request.session.clear()
         request.session["login_ip"] = request.state.source
-        return await oauth.oidc.authorize_redirect(request, origin + "/callback", nonce=secrets.token_urlsafe(32))
+        try:
+            return await oauth.oidc.authorize_redirect(request, origin + "/callback", nonce=secrets.token_urlsafe(32))
+        except Exception:
+            request.session.clear()
+            audit("login_unavailable", source_ip=request.state.source)
+            return layout('<section><h2>Sign-in unavailable</h2><p>Try again later.</p></section>', 503)
 
     @app.get("/callback")
     async def callback(request: Request):
@@ -192,21 +228,21 @@ def portal_app(store, proxy, origin, issuer, client_id, client_secret, session_k
             info = token["userinfo"]
             if info.get("iss") != issuer or not info.get("sub") or type(info.get("exp")) is not int:
                 raise Denied("Invalid identity")
-            role_claim = info.get("roles", [])
+            role_claim = info.get(role_claim_name, [])
             if not isinstance(role_claim, list) or not all(isinstance(r, str) for r in role_claim):
                 raise Denied("Invalid role claim")
-            roles = sorted(ROLES.intersection(role_claim))
+            roles = sorted({role_mapping[r] for r in role_claim if r in role_mapping})
             if not roles:
                 raise Denied("Role required")
             uid = str(info["sub"])
             if not 0 < len(uid) <= 256:
                 raise Denied("Invalid subject")
-            expiry = min(store.now() + 900, info["exp"])
+            expiry = min(store.now() + session_seconds, info["exp"])
             if expiry <= store.now():
                 raise Denied("Expired identity")
             request.session.clear()
-            request.session["user"] = {"id": uid, "roles": roles, "expires": expiry,
-                                       "ip": request.state.source, "csrf": secrets.token_urlsafe(32)}
+            request.session["sid"] = sessions.issue({"id": uid, "roles": roles, "expires": expiry,
+                                       "ip": request.state.source, "csrf": secrets.token_urlsafe(32)})
             audit("login", actor=uid, source_ip=request.state.source)
             return RedirectResponse("/", status_code=303)
         except Exception:
@@ -218,63 +254,79 @@ def portal_app(store, proxy, origin, issuer, client_id, client_secret, session_k
     async def index(request: Request):
         user = identity(request)
         if not user:
-            return layout('<section><p>Sign in with your organisation identity to enable temporary access.</p>'
-                          '<a class="login" href="/login">Sign in</a></section>')
+            return layout('<section class="login-panel"><p class="eyebrow">Temporary access</p>'
+                          '<h1>Access your applications</h1><p class="muted">Sign in with your organisation identity to grant temporary access from your public IP address.</p>'
+                          '<a class="login" href="/login">Sign in with your identity provider</a></section>')
         try:
             state = await run_in_threadpool(store.read)
         except (OSError, ValueError):
-            return HTMLResponse("State unavailable.", status_code=503)
-        roles = set(user["roles"])
-        ip = request.state.source
-        uid = user["id"]
+            return layout('<section><h2>State unavailable</h2><p>Access requests cannot be processed.</p></section>', 503)
+        roles, ip, uid = set(user["roles"]), request.state.source, user["id"]
+        now = store.now()
+        blocked = store.blocked(state, ip, uid, now)
+        granted = any(r["ip"] == ip and not store.blocked(state, ip, r["user"], now)
+                      for r in store.active(state["grants"], now))
+        label, cls = ("Blocked", "danger") if blocked else (("IP grant active", "ok") if granted else ("No active IP grant", ""))
         csrf_input = f'<input type="hidden" name="csrf" value="{esc(user["csrf"])}">'
-        body = f'<section><small>Detected source IP</small><h2>{esc(ip)}</h2><p>Roles: {esc(", ".join(sorted(roles)))}</p>'
-        if store.blocked(state, ip, uid):
-            body += '<p class="danger">Access requests temporarily blocked.</p>'
+        top = f'<form method="post" action="/logout">{csrf_input}<button class="secondary">Sign out</button></form>'
+        body = ('<h1>Temporary access</h1><p class="muted">Access to all JIT-protected applications</p>'
+                f'<section class="hero"><div><div class="eyebrow">Detected source IP</div><div class="ip">{esc(ip)}</div>'
+                f'<small>{esc(" · ".join(sorted(roles)))}</small></div><span class="status {cls}">{label}</span></section>')
+        if blocked:
+            body += '<section><p class="error">Access requests are temporarily blocked. Contact an administrator if needed.</p></section>'
         elif roles & {"Access.User", "Access.Admin"}:
-            body += ('<form method="post" action="/grant">' + csrf_input +
-                     '<label for="extra">Additional public IPs (optional, one per line, max. 5)</label>'
-                     '<textarea id="extra" name="extra" rows="3" maxlength="405" placeholder="Optional"></textarea>'
-                     '<p><small>All protected applications. Additional IPs '
-                     + ('are granted immediately.' if "Access.Admin" in roles else 'require approval.') + '</small></p><div class="buttons">')
+            body += ('<section><h2>Grant access</h2><form method="post" action="/grant">' + csrf_input +
+                     '<label for="extra">Additional public IPs <small>(optional)</small></label>'
+                     '<textarea id="extra" name="extra" rows="3" maxlength="405" placeholder="One individual IPv4 or IPv6 address per line"></textarea>'
+                     '<p class="muted">Max. 5 additional IPs. '
+                     + ('Administrator: additional IPs are granted immediately.' if "Access.Admin" in roles else 'Additional IPs require independent approval.')
+                     + '</p><div class="buttons" aria-label="Choose access duration">')
             for minutes in DURATIONS:
                 label = f"{minutes} min" if minutes < 60 else f"{minutes // 60} h"
                 body += f'<button name="minutes" value="{minutes}" type="submit">{label}</button>'
-            body += '</div></form>'
-        body += '</section>'
+            body += '</div><small>Selecting a duration submits the request immediately.</small></form></section>'
+        headings = {"grants": "Active grants", "pending": "Pending approvals", "blocks": "Active blocks"}
         for kind in ("grants", "pending", "blocks"):
-            rows = store.active(state[kind], store.now())
-            body += f'<section><h2>{esc(kind.title())}</h2>'
+            rows = store.active(state[kind], now)
+            body += f'<section><h2>{headings[kind]}</h2>'
             shown = 0
-            for row in rows:
+            for row in sorted(rows, key=lambda r: r["expires"]):
                 admin = "Access.Admin" in roles
                 approver = "Access.Approver" in roles
                 if row["user"] != uid and not (admin or "Access.Auditor" in roles or (kind == "pending" and approver)):
                     continue
                 shown += 1
-                remaining = max(0, row["expires"] - store.now())
-                body += f'<div class="row"><span>{esc(row["ip"])} · {remaining // 60} min remaining</span>'
+                remaining = max(0, row["expires"] - now)
+                when = f"{remaining // 3600} h {(remaining % 3600) // 60} min" if remaining >= 3600 else f"{(remaining + 59) // 60} min"
+                body += f'<div class="row"><span><strong>{esc(row["ip"])}</strong> <small> · {when} remaining</small>'
+                if kind == "pending":
+                    body += f'<small> · Requested duration: {row["minutes"]} min</small>'
+                if row["user"] != uid:
+                    body += f'<small> · Subject: {esc(row["user"])}</small>'
+                body += '</span>'
                 actions = []
-                if kind == "grants" and (admin or row["user"] == uid):
-                    actions = ["revoke"]
-                elif kind == "pending":
-                    if row["user"] != uid and (admin or approver):
-                        actions = ["approve", "reject"]
-                    elif row["user"] == uid:
-                        actions = ["cancel"]
-                elif kind == "blocks" and admin:
-                    actions = ["unblock"]
+                if not blocked:
+                    if kind == "grants" and (admin or ("Access.User" in roles and row["user"] == uid)):
+                        actions = ["revoke"]
+                    elif kind == "pending":
+                        if row["user"] != uid and (admin or approver):
+                            actions = ["approve", "reject"]
+                        elif row["user"] == uid and (admin or "Access.User" in roles):
+                            actions = ["cancel"]
+                    elif kind == "blocks" and admin:
+                        actions = ["unblock"]
                 if actions:
-                    body += f'<form method="post" action="/action">{csrf_input}<input type="hidden" name="id" value="{esc(row["id"])}">'
+                    body += f'<form class="actions" method="post" action="/action">{csrf_input}<input type="hidden" name="id" value="{esc(row["id"])}">'
                     for action in actions:
-                        body += f'<button name="action" value="{action}">{action.title()}</button> '
+                        css = "danger" if action in ("revoke", "cancel", "reject") else ""
+                        body += f'<button class="{css}" name="action" value="{action}">{action.title()}</button>'
                     body += '</form>'
                 body += '</div>'
             if not shown:
-                body += '<p>None.</p>'
+                body += '<p class="muted">None.</p>'
             body += '</section>'
-        body += f'<form method="post" action="/logout">{csrf_input}<button class="secondary">Sign out</button></form>'
-        return layout(body)
+        body += '<a href="/">Refresh status</a>'
+        return layout(body, top=top)
 
     @app.post("/grant")
     @app.post("/action")
@@ -287,6 +339,7 @@ def portal_app(store, proxy, origin, issuer, client_id, client_secret, session_k
             params = await form(request)
             csrf(request, params, user)
             if request.url.path == "/logout":
+                sessions.revoke(request.session.get("sid"))
                 request.session.clear()
             elif request.url.path == "/grant":
                 extra = [x.strip() for x in params.get("extra", "").splitlines() if x.strip()]
@@ -298,7 +351,7 @@ def portal_app(store, proxy, origin, issuer, client_id, client_secret, session_k
             return RedirectResponse("/", status_code=303)
         except (Denied, InvalidAddress, UnicodeError, ValueError):
             audit("request_denied", actor=user["id"], source_ip=request.state.source)
-            return HTMLResponse("<p>Request rejected.</p><p><a href='/'>Return</a></p>", status_code=403)
+            return layout('<section><h2>Request rejected</h2><p class="error">Check the IP addresses, permissions or active block.</p><a href="/">Return to access portal</a></section>', 403)
         except OSError:
             audit("state_unavailable")
             return Response(status_code=503)
@@ -312,6 +365,8 @@ def from_env():
         return gate_app(store, proxy, os.environ.get("BYPASS_CIDRS", "").split())
     if os.environ["MODE"] != "portal":
         raise ValueError("Unknown mode")
+    mapping = {os.environ.get("OIDC_ROLE_" + role.split(".")[1].upper(), role): role for role in ROLES}
     return portal_app(store, proxy, os.environ["PUBLIC_ORIGIN"], os.environ["OIDC_ISSUER"],
                       os.environ["OIDC_CLIENT_ID"], read_secret("OIDC_CLIENT_SECRET"),
-                      read_secret("SESSION_SECRET"))
+                      read_secret("SESSION_SECRET"), int(os.environ.get("SESSION_SECONDS", "900")),
+                      os.environ.get("OIDC_ROLE_CLAIM", "roles"), mapping)

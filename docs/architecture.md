@@ -30,13 +30,15 @@ No CDN or additional forward proxy is supported by the default trust model.
    validated ID token. The IdP must enforce MFA through conditional access.
 2. Session is HTTPS-only, host-only, SameSite=Lax, expiry capped at 15 minutes
    and bound to source IP. OAuth transient state and session claims are
-   authenticated in a signed cookie, not encrypted. No access/refresh tokens
-   are persisted. Logout clears local cookie, not IdP SSO; a copied cookie
-   may remain valid until expiry. Rotate session secret to invalidate all.
+   authenticated in a signed cookie during login; the authenticated session
+   contains only an opaque identifier. Roles and identity are held in a bounded
+   server-side memory store. No access/refresh tokens are persisted. Logout
+   revokes the server-side session and clears the cookie, not IdP SSO.
+   Restart invalidates all sessions; one portal worker is required.
 3. Submit a duration button. Form includes CSRF token and exact Origin check.
    All eligible apps are covered by one grant. Additional IPs are optional.
 4. Gate authorizes a request based on an unexpired exact IP grant and blocks.
-   Optional explicitly configured LAN/VPN networks bypass this check.
+   Explicit private LAN/VPN networks bypass the lease requirement, but still require readable valid state and must not be blocked.
 5. A separate approval starts an additional-IP lease at approval time.
 6. Revoke removes a grant immediately for new requests. Pruning on writes
    removes expired records; authorization never depends on a cleanup timer.

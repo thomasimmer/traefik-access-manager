@@ -5,15 +5,18 @@
 Create a public GitHub repository, default branch main. Enable branch
 protection requiring the CI test job and require PRs, restrict bypass,
 enable secret scanning and Dependabot. Workflow files use commit SHA pins.
-Set repository variable PUBLISH_ENABLED=true only after acceptance tests.
-Set TRIVY_IMAGE to a reviewed scanner image with its exact sha256 digest
-(e.g. aquasec/trivy@sha256:...). Do not use an unverified scanner tag.
+The publication job is enabled for main after all tests and scanning succeed.
+Set repository variable PUBLISH_ENABLED=false to pause promotions. The Trivy
+scanner is pinned to an upstream release digest and must be reviewed on updates.
 CI builds, runs unit/HTTP and live Traefik E2E tests, scans HIGH/CRITICAL
 vulnerabilities (including unfixed), generates an SBOM, pushes an immutable
 build tag, attests the digest, then promotes latest. The SBOM is retained in
 the workflow artifact. A scheduled build refreshes base/transitive packages.
 Explicit top-level dependency versions are pinned; transitive dependencies
-are not fully locked in this alpha. No image has been published yet.
+are not fully locked in this alpha. The exact scanned image is passed to a
+separate publishing job; it is not rebuilt. New GHCR packages may initially
+be private: set package visibility to public if necessary, and verify an
+anonymous pull before advertising it.
 
 Optional DEPENDENCY_AUTOMERGE=true queues single-package semver patch
 updates from Dependabot, only after mandatory branch rules are enabled.
@@ -24,7 +27,7 @@ Scheduled release builds cover merges that do not trigger push workflows.
 
 Use a tenant-specific OIDC issuer (never a common/multi-tenant endpoint
 unless explicitly designed and reviewed), confidential web app registration,
-exact callback https://access.example.org/callback, and assign the app roles
+exact callback PUBLIC_ORIGIN + /callback, and assign the app roles
 listed in architecture.md. Require assignment and enforce MFA for all
 assigned users through IdP policy. The app does not independently prove MFA
 from an optional token claim. Validate issuer, audience, nonce and signature
@@ -33,14 +36,17 @@ Use a dedicated application registration and rotate its secret.
 
 ## 3. Network and initial installation
 
-Choose a free Docker subnet (check existing routes first). Example:
+Choose a free dedicated Docker subnet (check existing routes first); set
+ACCESS_NETWORK, ACCESS_SUBNET and TRAEFIK_IP in your private .env. Create an
+internal network with the configured subnet:
 
 ```bash
-docker network create --internal --subnet 10.253.80.0/28 iam-access
+docker network create --internal --subnet "$ACCESS_SUBNET" "$ACCESS_NETWORK"
 ```
 
-Add this external network to the Traefik compose file, with a stable
-ipv4_address 10.253.80.2. Keep existing Traefik networks and socket proxy.
+The shell variables above must be loaded from your trusted installation
+configuration. Add this external network to the Traefik compose file, with a
+stable ipv4_address matching TRAEFIK_IP. Keep existing Traefik networks and socket proxy.
 Do not attach any unrelated application to iam-access. Do not enable
 forwardedHeaders.insecure or proxyProtocol.insecure. For direct Internet
 NAT, leave forwardedHeaders.trustedIPs empty. Confirm the actual WAN source
@@ -50,8 +56,8 @@ entrypoints. Restrict other host ports to LAN/VPN independently.
 Copy deploy/ to your installation directory. Copy .env.example to .env,
 fill in actual settings. Set BYPASS_CIDRS only to verified LAN/VPN client
 ranges, or leave empty; do not use Docker bridges as bypass ranges.
-Use the same UID for secret readers (10001) and rely on restrictive host
-permissions:
+Set the secret-file paths in .env (not secret values). Use the same UID for
+secret readers (10001) and rely on restrictive host permissions:
 
 ```bash
 umask 077
@@ -68,12 +74,13 @@ docker compose up -d --wait
 
 Before running the initialization commands, verify the exact image digest
 from the registry and set IAM_IMAGE in .env to that digest for the initial
-deployment. Example (replace DIGEST with the observed actual digest):
+deployment. Run the following with IMAGE_REF and REPOSITORY set to the
+verified package reference and its GitHub owner/repository:
 
 ```bash
-gh attestation verify oci://ghcr.io/thomasimmer/traefik-access-manager@sha256:DIGEST \
-  --repo thomasimmer/traefik-access-manager \
-  --signer-workflow thomasimmer/traefik-access-manager/.github/workflows/ci.yml \
+gh attestation verify "oci://$IMAGE_REF" \
+  --repo "$REPOSITORY" \
+  --signer-workflow "$REPOSITORY/.github/workflows/ci.yml" \
   --source-ref refs/heads/main
 ```
 
@@ -84,7 +91,10 @@ an explicitly trusted backup. Keep time synchronised.
 ## 4. Traefik integration
 
 Use traefik.dynamic.example.yml as an example, not a replacement for the
-existing configuration. Use only real configured host rules/service names.
+existing configuration. It uses Traefik file-provider Go templates. Pass only
+the portal host, entrypoint, cert resolver, priority, aliases and port values
+from .env to Traefik. Do not share secret values or paths with Traefik.
+IAM_PORTAL_HOST must match the host in PUBLIC_ORIGIN. Use only real configured host rules/service names.
 The portal rule must outrank the external deny router and must not use the
 JIT middleware; no generic public fallback. Apply iam-jit to explicitly
 selected existing private HTTP routers; for global grant scope, attach the
@@ -119,10 +129,22 @@ The gateway has no public route, including health endpoints.
 
 Install gh CLI with support for OCI attestation verification, Docker and
 flock on the server. After initial verification, use update.sh manually,
-then install the example systemd timer at the correct directory. It pulls
+then install the generic systemd service and timer templates. From the
+installation directory, run:
+
+```bash
+sudo cp iam-update@.service iam-update@.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now "iam-update@$(systemd-escape --path "$PWD").timer"
+```
+
+The timer uses the installation directory as its instance, without a fixed
+host filesystem path. It pulls
 latest, verifies GH build provenance against the configured repository and
 workflow on main, tests imports, updates only portal/gate, health-checks and
-rolls back to prior image digest if needed. Do not enable Watchtower for
+rolls back to prior image digest if needed. After success it atomically
+records the verified digest in .env so later Compose restarts cannot
+silently install an unverified floating tag. Do not enable Watchtower for
 these two services; add com.centurylinklabs.watchtower.enable=false labels
 if Watchtower is present. Configure a trusted root-owned post-deploy-check.sh
 with your own independent external smoke probes. Updates refuse to start

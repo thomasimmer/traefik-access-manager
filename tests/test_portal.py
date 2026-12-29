@@ -28,8 +28,10 @@ class Portal(unittest.TestCase):
     def session(self, role):
         user = {"id": "alice", "roles": [role], "expires": self.store.now() + 600,
                 "ip": "8.8.8.8", "csrf": "test-csrf"}
-        cookie = self.signer.sign(base64.b64encode(json.dumps({"user":user}).encode())).decode()
+        sid = self.client.app.state.sessions.issue(user)
+        cookie = self.signer.sign(base64.b64encode(json.dumps({"sid":sid}).encode())).decode()
         self.client.cookies.set("__Host-iam", cookie)
+        return cookie
 
     def test_anonymous_cannot_grant(self):
         r = self.client.post("/grant", headers=self.headers, data={"minutes":"10","extra":""})
@@ -58,3 +60,24 @@ class Portal(unittest.TestCase):
         self.session("Access.Admin")
         r = self.client.post("/grant", headers={**self.headers,"X-Forwarded-For":"1.1.1.1"}, data={"minutes":"10","extra":"","csrf":"test-csrf"})
         self.assertEqual(r.status_code, 401)
+
+    def test_logout_revokes_copied_cookie(self):
+        cookie = self.session("Access.Admin")
+        response = self.client.post("/logout", headers=self.headers, data={"csrf":"test-csrf"}, follow_redirects=False)
+        self.assertEqual(response.status_code, 303)
+        self.client.cookies.set("__Host-iam", cookie)
+        response = self.client.post("/grant", headers=self.headers, data={"minutes":"10","extra":"","csrf":"test-csrf"})
+        self.assertEqual(response.status_code, 401)
+
+    def test_legacy_cookie_claims_not_authority(self):
+        forged = {"user":{"id":"forged","roles":["Access.Admin"],"expires":self.store.now()+600,"ip":"8.8.8.8","csrf":"test-csrf"}}
+        self.client.cookies.set("__Host-iam", self.signer.sign(base64.b64encode(json.dumps(forged).encode())).decode())
+        self.assertEqual(self.client.post("/grant", headers=self.headers, data={"minutes":"10","csrf":"test-csrf"}).status_code, 401)
+
+    def test_wrong_host(self):
+        self.session("Access.Admin")
+        self.assertEqual(self.client.get("/", headers={**self.headers,"Host":"invalid.example"}).status_code, 403)
+
+    def test_unicode_csrf_is_rejected(self):
+        self.session("Access.Admin")
+        self.assertEqual(self.client.post("/grant",headers=self.headers,data={"minutes":"10","csrf":"é"}).status_code,403)
