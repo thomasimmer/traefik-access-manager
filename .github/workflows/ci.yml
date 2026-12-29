@@ -1,0 +1,83 @@
+name: CI and release
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: iam-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: docker build --pull -t iam:test .
+      - run: |
+          docker run --rm --entrypoint python -v "$PWD/tests:/tests:ro" iam:test -m unittest discover -s /tests -v
+          docker compose --env-file deploy/.env.example -f deploy/compose.yaml config --quiet
+      - run: bash tests/traefik-e2e.sh iam:test
+  publish:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.PUBLISH_ENABLED == 'true'
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build candidate and retest
+        run: |
+          docker build --pull -t iam:release .
+          docker run --rm --entrypoint python -v "$PWD/tests:/tests:ro" iam:release -m unittest discover -s /tests -v
+          bash tests/traefik-e2e.sh iam:release
+      - name: Scan image and generate SBOM
+        env:
+          TRIVY_IMAGE: ${{ vars.TRIVY_IMAGE }}
+        run: |
+          [[ "$TRIVY_IMAGE" =~ ^[a-zA-Z0-9./:_-]+@sha256:[a-f0-9]{64}$ ]] || { echo "Configure a verified Trivy image digest"; exit 1; }
+          docker save iam:release -o "$RUNNER_TEMP/image.tar"
+          docker run --rm -v "$RUNNER_TEMP:/scan" "$TRIVY_IMAGE" image --input /scan/image.tar --scanners vuln --severity HIGH,CRITICAL --exit-code 1
+          docker run --rm -v "$RUNNER_TEMP:/scan" "$TRIVY_IMAGE" image --input /scan/image.tar --format cyclonedx --output /scan/sbom.json
+      - name: Push immutable candidate
+        id: push
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          name="ghcr.io/${GITHUB_REPOSITORY,,}"
+          candidate="$name:build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag iam:release "$candidate"
+          docker push "$candidate"
+          ref=$(docker inspect --format '{{index .RepoDigests 0}}' "$candidate")
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "digest=${ref#*@}" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a
+        with:
+          subject-name: ${{ steps.push.outputs.name }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: sbom
+          path: ${{ runner.temp }}/sbom.json
+      - name: Promote verified candidate to latest
+        env:
+          IMAGE_NAME: ${{ steps.push.outputs.name }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          docker pull "$IMAGE_NAME@$DIGEST"
+          docker tag "$IMAGE_NAME@$DIGEST" "$IMAGE_NAME:latest"
+          docker push "$IMAGE_NAME:latest"

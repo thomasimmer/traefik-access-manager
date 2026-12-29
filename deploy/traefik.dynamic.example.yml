@@ -1,0 +1,39 @@
+# Example only. Match the existing global deny priority and service names.
+http:
+  routers:
+    iam-portal:
+      rule: Host(`access.example.org`) && (Path(`/`) || Path(`/login`) || Path(`/callback`) || Path(`/grant`) || Path(`/action`) || Path(`/logout`) || Path(`/style.css`))
+      entryPoints: [websecure]
+      priority: 2000000300
+      middlewares: [iam-rate]
+      service: iam-portal
+      tls:
+        certResolver: letsencrypt
+    example-jit:
+      rule: Host(`private.example.org`)
+      entryPoints: [websecure]
+      priority: 2000000100
+      middlewares: [iam-jit]
+      service: example-service
+      tls:
+        certResolver: letsencrypt
+  services:
+    iam-portal:
+      loadBalancer:
+        servers:
+          - url: http://iam-portal:8080
+    example-service:
+      loadBalancer:
+        servers:
+          - url: http://example-backend:8080
+  middlewares:
+    iam-rate:
+      rateLimit:
+        average: 10
+        burst: 20
+    iam-jit:
+      forwardAuth:
+        address: http://iam-gate:8081/authorize
+        trustForwardHeader: false
+        authRequestHeaders: [X-IAM-Unused]
+        maxResponseBodySize: 4096

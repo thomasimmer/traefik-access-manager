@@ -1,0 +1,11 @@
+[Unit]
+Description=Traefik Access Manager verified image update
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/appl/traefik-access-manager
+ExecStart=/appl/traefik-access-manager/update.sh
+TimeoutStartSec=600
+UMask=0077

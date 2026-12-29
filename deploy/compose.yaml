@@ -1,0 +1,67 @@
+name: traefik-access-manager
+x-runtime: &runtime
+  image: ${IAM_IMAGE:-ghcr.io/thomasimmer/traefik-access-manager:latest}
+  restart: unless-stopped
+  labels:
+    com.centurylinklabs.watchtower.enable: 'false'
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  pids_limit: 128
+  mem_limit: 256m
+  tmpfs: [/tmp:rw,noexec,nosuid,size=16m]
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "5"
+      compress: "true"
+services:
+  portal:
+    <<: *runtime
+    environment:
+      MODE: portal
+      TRUSTED_PROXY_IP: ${TRAEFIK_IP:?Set Traefik IP}
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:?Set origin}
+      OIDC_ISSUER: ${OIDC_ISSUER:?Set issuer}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:?Set client ID}
+      OIDC_CLIENT_SECRET_FILE: /run/secrets/oidc_client_secret
+      SESSION_SECRET_FILE: /run/secrets/session_secret
+    secrets: [oidc_client_secret, session_secret]
+    volumes: [state:/data]
+    networks:
+      access:
+        aliases: [iam-portal]
+      egress: {}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz',timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+  gate:
+    <<: *runtime
+    environment:
+      MODE: gate
+      TRUSTED_PROXY_IP: ${TRAEFIK_IP:?Set Traefik IP}
+      BYPASS_CIDRS: ${BYPASS_CIDRS:-}
+    volumes: [state:/data:ro]
+    networks:
+      access:
+        aliases: [iam-gate]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/healthz',timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+volumes:
+  state:
+networks:
+  access:
+    external: true
+    name: ${ACCESS_NETWORK:-iam-access}
+  egress: {}
+secrets:
+  oidc_client_secret:
+    file: ./secrets/oidc_client_secret
+  session_secret:
+    file: ./secrets/session_secret

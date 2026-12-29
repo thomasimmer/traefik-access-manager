@@ -1,0 +1,46 @@
+name: Dependency auto-merge
+# A trusted scheduled workflow, never executes code from dependency PRs.
+on:
+  schedule:
+    - cron: "37 2 * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+  pull-requests: write
+jobs:
+  queue:
+    if: vars.DEPENDENCY_AUTOMERGE == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Queue patch-only Python dependency updates
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python - <<'PY'
+          import json, os, re, subprocess
+          def gh(*args):
+              return subprocess.check_output(["gh", *args], text=True)
+          repo = os.environ["GITHUB_REPOSITORY"]
+          prs = json.loads(gh("pr","list","--repo",repo,"--author","app/dependabot","--state","open","--json","number,baseRefName,headRefOid,author"))
+          for pr in prs:
+              if pr["baseRefName"] != "main" or pr["author"]["login"] not in ("dependabot", "dependabot[bot]"):
+                  continue
+              n = str(pr["number"])
+              files = json.loads(gh("api", f"repos/{repo}/pulls/{n}/files"))
+              if len(files) != 1 or files[0]["filename"] != "requirements.txt":
+                  continue
+              patch = files[0].get("patch", "")
+              added = [line[1:] for line in patch.splitlines() if line.startswith("+") and not line.startswith("+++")]
+              removed = [line[1:] for line in patch.splitlines() if line.startswith("-") and not line.startswith("---")]
+              if len(added) != 1 or len(removed) != 1:
+                  continue
+              a = re.fullmatch(r"([A-Za-z0-9_-]+)==(\d+)\.(\d+)\.(\d+)", added[0])
+              b = re.fullmatch(r"([A-Za-z0-9_-]+)==(\d+)\.(\d+)\.(\d+)", removed[0])
+              if not a or not b or a.groups()[:3] != b.groups()[:3] or int(a[4]) <= int(b[4]):
+                  continue
+              # Require the configured required checks to be successful.
+              if subprocess.run(["gh","pr","checks",n,"--repo",repo,"--required"]).returncode:
+                  continue
+              # Branch rules must require the CI test job. Do not enable without them.
+              subprocess.run(["gh","pr","merge",n,"--repo",repo,"--auto","--squash","--match-head-commit",pr["headRefOid"]], check=True)
+          PY
