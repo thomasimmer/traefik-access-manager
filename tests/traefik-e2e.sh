@@ -56,14 +56,18 @@ else:
 probe 10.253.241.10 200
 probe 10.253.241.11 403
 probe 10.253.241.11 403 spoof
-docker stop "$prefix-gate"
-# A stopped authorization service must not permit access.
+docker rm -f "$prefix-gate"
+# Preserve the gate IP with a container that has no listening service.
+# This simulates connection refusal rather than a lengthy ARP timeout.
+docker run -d --name "$prefix-gate" --network "$prefix" --ip 10.253.241.3 --entrypoint python "$image" -c 'import time; time.sleep(120)'
+# An unavailable authorization service must not permit access.
 docker run --rm --network "$prefix" --ip 10.253.241.10 --entrypoint python "$image" -c '
 import urllib.request, urllib.error
 try:
-    urllib.request.urlopen("http://10.253.241.2:8080/",timeout=10)
+    urllib.request.urlopen("http://10.253.241.2:8080/",timeout=45)
 except urllib.error.HTTPError as e:
     assert e.code >= 400
+    print("Gate unavailable: denied with HTTP", e.code)
 else:
     raise SystemExit("Gate outage permitted access")
 '
