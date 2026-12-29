@@ -4,7 +4,7 @@
 
 * Revocable server-side login sessions, exact origin/host validation and fail-closed private bypass.
 * Responsive portal with access status and role-specific controls.
-* Smaller Alpine runtime and patched Authlib, msgpack, urllib3 and setuptools after the initial image scan.
+* Smaller Alpine runtime, patched Authlib and removal of unused package-management tooling after the initial image scan.
 * Generic .env-driven deployment and exact scanned-image release pipeline.
 
 ## 0.1.0-alpha (unreleased)
