@@ -38,9 +38,9 @@ def base_app():
             "Cache-Control": "no-store",
             "X-Content-Type-Options": "nosniff",
             "X-Frame-Options": "DENY",
-            "Referrer-Policy": "no-referrer",
             "Content-Security-Policy": "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
         })
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
         return response
     return app
 
@@ -121,7 +121,7 @@ def layout(body, status=200, top=""):
                         '<body><main><header><div class="brand"><span class="mark" aria-hidden="true">T</span>'
                         'Traefik Access Manager</div>' + top + '</header>' + body +
                         '<footer class="footer">IP access complements application authentication.</footer></main></body></html>',
-                        status_code=status)
+                        status_code=status, headers={"Referrer-Policy": "same-origin"})
 
 
 def read_secret(name):
@@ -178,21 +178,25 @@ def portal_app(store, proxy, origin, issuer, client_id, client_secret, session_k
         return user
 
     def csrf(request, params, user):
-        if (request.headers.getlist("origin") != [origin] or
-                not secrets.compare_digest(params.get("csrf", "").encode("utf-8"), user["csrf"].encode("utf-8"))):
-            raise Denied("Invalid form origin or token")
+        if request.headers.getlist("origin") != [origin]:
+            raise Denied("Invalid form origin", code="origin_mismatch")
+        if not secrets.compare_digest(params.get("csrf", "").encode("utf-8"), user["csrf"].encode("utf-8")):
+            raise Denied("Invalid form token", code="csrf_invalid")
 
     async def form(request):
         if request.headers.get("content-type", "").split(";")[0] != "application/x-www-form-urlencoded":
-            raise Denied("Invalid form encoding")
+            raise Denied("Invalid form encoding", code="invalid_form")
         body = bytearray()
         async for chunk in request.stream():
             body.extend(chunk)
             if len(body) > 4096:
-                raise Denied("Form too large")
-        fields = parse_qs(body.decode("utf-8"), keep_blank_values=True, max_num_fields=8)
+                raise Denied("Form too large", code="invalid_form")
+        try:
+            fields = parse_qs(body.decode("utf-8"), keep_blank_values=True, max_num_fields=8)
+        except (UnicodeError, ValueError) as exc:
+            raise Denied("Invalid form data", code="invalid_form") from exc
         if any(len(v) != 1 for v in fields.values()):
-            raise Denied("Duplicate form field")
+            raise Denied("Duplicate form field", code="invalid_form")
         return {k: v[0] for k, v in fields.items()}
 
     @app.get("/healthz")
@@ -328,13 +332,41 @@ def portal_app(store, proxy, origin, issuer, client_id, client_secret, session_k
         body += '<a href="/">Refresh status</a>'
         return layout(body, top=top)
 
+    error_messages = {
+        "request_denied": "This request could not be completed. Return to the portal and try again.",
+        "session_expired": "Your session expired or your network changed. Sign in again.",
+        "origin_mismatch": "The browser did not provide a valid same-site origin. Reload the portal and try again.",
+        "csrf_invalid": "The form is no longer valid. Reload the portal or sign in again.",
+        "invalid_form": "The request format is invalid. Reload the portal and try again.",
+        "invalid_address": "Enter only valid individual public IPv4 or IPv6 addresses.",
+        "no_public_address": "No public IP address is available to grant. Use a public network or enter an individual public IP.",
+        "broad_network_blocked": "Network ranges are not permitted. Access is temporarily blocked.",
+        "account_blocked": "Access requests are temporarily blocked. Contact an administrator if needed.",
+        "insufficient_permissions": "You do not have permission for this action.",
+        "invalid_duration": "Select one of the available access durations.",
+        "too_many_addresses": "Enter no more than five additional addresses.",
+        "target_unavailable": "The requested address or approval is unavailable.",
+        "record_limit": "The maximum number of active records has been reached.",
+        "invalid_action": "This action is not available.",
+        "record_unavailable": "This record is no longer available. Refresh the portal.",
+        "self_approval": "An independent approver must approve this request.",
+        "state_unavailable": "Access requests are temporarily unavailable. Try again later."
+    }
+
+    def error_page(code, status=403):
+        code = code if code in error_messages else "request_denied"
+        return layout('<section><h2>Request rejected</h2><p class="error">' + esc(error_messages[code])
+                      + '</p><p class="muted">Error code: ' + esc(code)
+                      + '</p><a href="/">Return to access portal</a></section>', status)
+
     @app.post("/grant")
     @app.post("/action")
     @app.post("/logout")
     async def mutate(request: Request):
         user = identity(request)
         if not user:
-            return Response(status_code=401)
+            audit("request_denied", reason="session_expired", source_ip=request.state.source)
+            return error_page("session_expired", 401)
         try:
             params = await form(request)
             csrf(request, params, user)
@@ -343,18 +375,23 @@ def portal_app(store, proxy, origin, issuer, client_id, client_secret, session_k
                 request.session.clear()
             elif request.url.path == "/grant":
                 extra = [x.strip() for x in params.get("extra", "").splitlines() if x.strip()]
+                try:
+                    minutes = int(params.get("minutes", ""))
+                except ValueError as exc:
+                    raise Denied("Invalid duration", code="invalid_duration") from exc
                 await run_in_threadpool(store.submit, user["id"], user["roles"],
-                                        request.state.source, int(params.get("minutes", "")), extra)
+                                        request.state.source, minutes, extra)
             else:
                 await run_in_threadpool(store.action, user["id"], user["roles"], request.state.source,
                                         params.get("action"), params.get("id"))
             return RedirectResponse("/", status_code=303)
-        except (Denied, InvalidAddress, UnicodeError, ValueError):
-            audit("request_denied", actor=user["id"], source_ip=request.state.source)
-            return layout('<section><h2>Request rejected</h2><p class="error">Check the IP addresses, permissions or active block.</p><a href="/">Return to access portal</a></section>', 403)
-        except OSError:
-            audit("state_unavailable")
-            return Response(status_code=503)
+        except (Denied, InvalidAddress) as exc:
+            code = exc.code if exc.code in error_messages else "request_denied"
+            audit("request_denied", actor=user["id"], source_ip=request.state.source, reason=code)
+            return error_page(code)
+        except (OSError, ValueError):
+            audit("state_unavailable", reason="state_unavailable")
+            return error_page("state_unavailable", 503)
     return app
 
 
