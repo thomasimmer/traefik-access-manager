@@ -32,6 +32,33 @@ jobs:
         run: |
           docker run --rm --entrypoint python -v "$PWD/tests:/tests:ro" iam:test -c 'import authlib, itsdangerous; import unittest; result=unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.discover("/tests")); assert result.wasSuccessful() and not result.skipped'
           docker compose --env-file deploy/.env.example -f deploy/compose.yaml config --quiet
+          docker compose --env-file deploy/.env.example -f deploy/compose.yaml config --format json | python3 -c 'import json,sys; services=json.load(sys.stdin)["services"]; expected=["/tmp:rw,noexec,nosuid,size=16m"]; assert all(services[name]["tmpfs"] == expected for name in ("portal","gate")), "Invalid tmpfs mount options"'
+      - name: Validate production Compose container creation
+        env:
+          IAM_IMAGE: iam:test
+          ACCESS_NETWORK: ci-compose-runtime
+          TRAEFIK_IP: 192.0.2.10
+          PUBLIC_ORIGIN: https://access.example.org
+          OIDC_ISSUER: https://issuer.example.org
+          OIDC_CLIENT_ID: ci-fixture
+          STATE_VOLUME: ci-compose-runtime-state
+        run: |
+          export OIDC_CLIENT_SECRET_PATH="$RUNNER_TEMP/iam-ci-client-secret"
+          export SESSION_SECRET_PATH="$RUNNER_TEMP/iam-ci-session-secret"
+          printf '%s' 'ci-only-placeholder' > "$OIDC_CLIENT_SECRET_PATH"
+          printf '%s' 'ci-only-placeholder' > "$SESSION_SECRET_PATH"
+          chmod 600 "$OIDC_CLIENT_SECRET_PATH" "$SESSION_SECRET_PATH"
+          compose=(docker compose -p ci-compose-runtime --env-file deploy/.env.example -f deploy/compose.yaml)
+          cleanup() {
+            "${compose[@]}" down --volumes --remove-orphans || true
+            docker network rm "$ACCESS_NETWORK" || true
+            rm -f "$OIDC_CLIENT_SECRET_PATH" "$SESSION_SECRET_PATH"
+          }
+          trap cleanup EXIT
+          docker network create --internal "$ACCESS_NETWORK"
+          "${compose[@]}" create --no-build --pull never
+      - name: Traefik end-to-end tests
+        run: |
           bash tests/traefik-e2e.sh iam:test
       - name: Scan exact image, generate SBOM
         env:
