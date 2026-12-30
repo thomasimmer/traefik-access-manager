@@ -18,7 +18,7 @@ MAX_STATE_BYTES = 8 * 1024 * 1024
 
 
 class InvalidAddress(ValueError):
-    pass
+    code = "invalid_address"
 
 
 class BroadNetwork(InvalidAddress):
@@ -26,7 +26,9 @@ class BroadNetwork(InvalidAddress):
 
 
 class Denied(ValueError):
-    pass
+    def __init__(self, message="", *, code="request_denied"):
+        super().__init__(message)
+        self.code = code
 
 
 def address(value, public=False):
@@ -125,7 +127,10 @@ class Store:
             data = handle.read(MAX_STATE_BYTES + 1)
         if len(data) > MAX_STATE_BYTES:
             raise ValueError("Oversized state")
-        return _validate(json.loads(data, object_pairs_hook=unique_object))
+        try:
+            return _validate(json.loads(data, object_pairs_hook=unique_object))
+        except InvalidAddress as exc:
+            raise ValueError("Invalid state address") from exc
 
     def _write(self, state):
         payload = json.dumps(_validate(state), separators=(",", ":"), allow_nan=False)
@@ -195,15 +200,15 @@ class Store:
     def submit(self, user, roles, source, minutes, extra):
         source = address(source)
         if not ({"Access.User", "Access.Admin"} & set(roles)):
-            raise Denied("Role required")
+            raise Denied("Role required", code="insufficient_permissions")
         if type(minutes) is not int or minutes not in DURATIONS:
-            raise Denied("Invalid duration")
+            raise Denied("Invalid duration", code="invalid_duration")
         with self.lock():
             state = self.read()
             now = self.now()
             self._prune(state, now)
             if self.blocked(state, source, user, now):
-                raise Denied("Temporarily blocked")
+                raise Denied("Temporarily blocked", code="account_blocked")
             try:
                 targets = set()
                 invalid = False
@@ -217,7 +222,7 @@ class Store:
                 if invalid:
                     raise InvalidAddress("Invalid extra address")
                 if len(extra) > 5:
-                    raise Denied("Maximum five additional addresses")
+                    raise Denied("Maximum five additional addresses", code="too_many_addresses")
             except BroadNetwork:
                 repeat = any(r["ip"] == source or r["user"] == user for r in state["strikes"])
                 state["strikes"].append(self._record(user, source, now, 86400))
@@ -226,18 +231,18 @@ class Store:
                 state["pending"] = [r for r in state["pending"] if r["user"] != user]
                 self._write(state)
                 audit("abuse_network", actor=user, source_ip=source, repeat=repeat)
-                raise Denied("Network ranges prohibited; source and account blocked")
+                raise Denied("Network ranges prohibited; source and account blocked", code="broad_network_blocked")
             try:
                 targets.add(address(source, public=True))
             except InvalidAddress:
                 pass
             if not targets:
-                raise Denied("No public IP to grant")
+                raise Denied("No public IP to grant", code="no_public_address")
             count = 0
             events = []
             for ip in sorted(targets):
                 if self.blocked(state, ip, now=now):
-                    raise Denied("Target blocked")
+                    raise Denied("Target blocked", code="target_unavailable")
                 immediate = ip == source or "Access.Admin" in roles
                 kind = "grants" if immediate else "pending"
                 row = self._record(user, ip, now, minutes * 60 if immediate else 86400,
@@ -247,7 +252,7 @@ class Store:
                 events.append(("grant_created" if immediate else "approval_requested", ip, row["id"]))
                 count += 1
             if sum(r["user"] == user for r in state["grants"] + state["pending"]) > 30:
-                raise Denied("Active record limit reached")
+                raise Denied("Active record limit reached", code="record_limit")
             self._write(state)
             for event, ip, record_id in events:
                 audit(event, actor=user, source_ip=source, target_ip=ip, minutes=minutes, record_id=record_id)
@@ -259,11 +264,11 @@ class Store:
             now = self.now()
             self._prune(state, now)
             if self.blocked(state, source, actor, now):
-                raise Denied("Temporarily blocked")
+                raise Denied("Temporarily blocked", code="account_blocked")
             admin = "Access.Admin" in roles
             if action in ("approve", "reject"):
                 if not admin and "Access.Approver" not in roles:
-                    raise Denied("Approver role required")
+                    raise Denied("Approver role required", code="insufficient_permissions")
                 kind = "pending"
             elif action == "revoke":
                 kind = "grants"
@@ -272,21 +277,21 @@ class Store:
             elif action == "unblock" and admin:
                 kind = "blocks"
             else:
-                raise Denied("Unknown or unauthorized action")
+                raise Denied("Unknown or unauthorized action", code="invalid_action")
             row = next((r for r in state[kind] if r["id"] == record_id), None)
             if row is None:
-                raise Denied("Record not found")
+                raise Denied("Record not found", code="record_unavailable")
             if action in ("approve", "reject") and row["user"] == actor:
-                raise Denied("Self approval is prohibited")
+                raise Denied("Self approval is prohibited", code="self_approval")
             if action in ("revoke", "cancel") and not admin and (
                     "Access.User" not in roles or row["user"] != actor):
-                raise Denied("Not your record or role")
+                raise Denied("Not your record or role", code="insufficient_permissions")
             if action == "approve":
                 if self.blocked(state, row["ip"], row["user"], now):
-                    raise Denied("Blocked request")
+                    raise Denied("Blocked request", code="target_unavailable")
                 state["grants"] = [r for r in state["grants"] if not (r["user"] == row["user"] and r["ip"] == row["ip"])]
                 if sum(r["user"] == row["user"] for r in state["grants"]) >= 30:
-                    raise Denied("Active grant limit reached")
+                    raise Denied("Active grant limit reached", code="record_limit")
                 state["grants"].append(self._record(row["user"], row["ip"], now, row["minutes"] * 60, approved_by=actor))
             state[kind].remove(row)
             self._write(state)
